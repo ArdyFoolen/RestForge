@@ -85,51 +85,57 @@ class AuthController
 			'refresh_token',
 		]);
 
+		Validator::required($data, ['refresh_token']);
 		Validator::string($data, 'refresh_token');
-		
-		$id = trim($data['refresh_token']?? '');
 
-		$sessionId = Jwt::sessionId();
-		
-		if (($sessionId ?? '') == '') {
-				Response::error('Invalid session id.', 400);
+		$sessionId = Jwt::sessionId() ?? '';
+		if (!preg_match('/^[a-f0-9]{32}$/', $sessionId)) {
+			Response::error('Invalid session id.', 400);
 		}
 		
+		// Serialize refreshes: the read-modify-write of the session must not interleave.
+		// Released automatically when the request ends (Response::* exits).
+		$lock = fopen(dirname(__DIR__, 2) . '/Storage/refresh.lock', 'c');
+		flock($lock, LOCK_EX);
+	
 		$session = Storage::read(SessionController::COLLECTION, $sessionId);
 		
 		if ($session === null || $session['revoked'] === true) {
 			Response::error('Invalid session.', 401);
 		}
+		if ($session === null
+        || $session['revoked'] === true
+        || strtotime($session['absolute_expires_at']) < time()) {
+			Response::error('Invalid session.', 401);
+		}
 
+		$id = trim($data['refresh_token'] ?? '');
 		$currentRefreshTokenHash = hash_hmac(
 			'sha256',
 			$id,
 			Config::get('app_secret')
 		);
 
-		$index = true;
+		$index = null;
 		foreach ($session['refresh_tokens'] as $i => $refreshToken) {
-			if ($refreshToken['token_hash'] === $currentRefreshTokenHash) {
-
+			if (hash_equals($refreshToken['token_hash'], $currentRefreshTokenHash)) {
 				$index = $i;
-
-				if (strtotime($refreshToken['expires_at']) < time()) {
-					$this->invalidateSessionAndRefreshTokens($session);
-					Response::error('Invalid refresh token.', 401);
-				}
-
-				if ($refreshToken['revoked'] === true) {
-					$this->invalidateSessionAndRefreshTokens($session);
-					Response::error('Invalid refresh token.', 401);
-				}
-
 				break;
 			}
 		}
 
-		if ($index === null) {
+		if ($index === null
+        || $session['refresh_tokens'][$index]['revoked'] === true
+        || strtotime($session['refresh_tokens'][$index]['expires_at']) < time()) {
 			$this->invalidateSessionAndRefreshTokens($session);
 			Response::error('Invalid refresh token.', 401);
+		}
+
+		// Identity comes from the stored session, never from the (unverified) bearer token
+		$user = Storage::read(UserController::COLLECTION, $session['user_id']);
+		if ($user === null || !$user['enabled']) {
+			$this->invalidateSessionAndRefreshTokens($session);
+			Response::error('Invalid session.', 401);
 		}
 
 		$newRefreshToken = bin2hex(random_bytes(64));
@@ -144,18 +150,16 @@ class AuthController
 			->modify(Config::get('refresh_expiration'))
 			->format('c');
 
-		$newToken = [
+		// Mark current token as revoked
+		$session['refresh_tokens'][$index]['revoked'] = true;
+
+		// Add the new refresh token
+		$session['refresh_tokens'][] = [
 			'token_hash' => $newRefreshTokenHash,
 			'parent_id'  => $currentRefreshTokenHash,
 			'expires_at' => $expiresAt,
 			'revoked'    => false,
 		];
-
-		// Mark current token as revoked
-		$session['refresh_tokens'][$index]['revoked'] = true;
-
-		// Add the new refresh token
-		$session['refresh_tokens'][] = $newToken;
 
 		usort(
 			$session['refresh_tokens'],
@@ -169,14 +173,11 @@ class AuthController
 
 		Storage::update(SessionController::COLLECTION, $session['id'], $session);
 
-		$user = Jwt::principal();
-		$token = Jwt::create($user['username'], $sessionId);
-
 		Response::success([
-			'token' => $token,
-			'refresh_token' => $newRefreshToken,
-			'expires_in' => Config::get('token_lifetime')
-		]);
+				'token'         => Jwt::create($user['username'], $sessionId),
+				'refresh_token' => $newRefreshToken,
+				'expires_in'    => Config::get('token_lifetime'),
+			]);
 	}
 
 	public static function verifyPassword(string $password, string $hash): bool
